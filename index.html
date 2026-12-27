@@ -3641,7 +3641,9 @@ const Store=(()=>{
   const clone=o=>o==null?o:JSON.parse(JSON.stringify(o));
   // v48: رقم نسخة المستند كما قرأه هذا المتصفح؛ الخادم يرفض الحفظ إن عدّله غيرك بعد قراءتك
   const TRACK={cases:1,decisions:1,inbox:1,badges:1,settings:1,users:1};
-  function revs(r){ const m=r&&r.revs; if(!m||!snap) return; Object.keys(m).forEach(key=>{ const i=key.indexOf('/'), c=key.slice(0,i), id=key.slice(i+1); if(snap[c]&&snap[c][id]) snap[c][id]._rev=m[key]; }); }
+  let seen={};
+  function revs(r){ const m=r&&r.revs; if(!m) return; Object.keys(m).forEach(key=>{ seen[key]=m[key]; const i=key.indexOf('/'), c=key.slice(0,i), id=key.slice(i+1); if(snap&&snap[c]&&snap[c][id]) snap[c][id]._rev=m[key]; }); }
+  function markSeen(){ if(!snap) return; const m={}; Object.keys(TRACK).forEach(c=>{ const o=snap[c]||{}; Object.keys(o).forEach(id=>{ if(o[id]) m[c+'/'+id]=Number(o[id]._rev||0); }); }); seen=m; }
   const k=(c,id)=>'useb:'+c+':'+id;
   async function init(){
     if(kind) return kind;
@@ -3664,7 +3666,8 @@ const Store=(()=>{
     init, kind:()=>kind,
     clearHeavy(c,pfx){ if(!heavy[c]) return; if(!pfx){ delete heavy[c]; return; } Object.keys(heavy[c]).forEach(k=>{ if(k.indexOf(pfx)===0) delete heavy[c][k]; }); },
     // يجمع كل عمليات الحفظ داخل إجراء واحد ويرسلها للخادم في طلب واحد أو دفعات آمنة الحجم (وضع الخادم فقط)
-    async tx(fn){ if(kind!=='remote'||batch) return fn(); batch=[]; try{ const out=await fn(); const w=batch; batch=null; if(w.length){ let cur=[],sz=0; for(const it of w){ const l=JSON.stringify(it).length; if(cur.length&&sz+l>75000){ revs(await bk('batch',{writes:cur})); cur=[]; sz=0; } cur.push(it); sz+=l; } if(cur.length) revs(await bk('batch',{writes:cur})); } return out; } catch(e){ batch=null; snap=null; throw e; } },
+    async tx(fn){ if(kind!=='remote'||batch) return fn(); batch=[]; try{ const out=await fn(); const w=batch; batch=null; if(w.length){ let cur=[],sz=0; for(const it of w){ const l=JSON.stringify(it).length; if(cur.length&&sz+l>75000){ revs(await bk('batch',{writes:cur})); cur=[]; sz=0; } cur.push(it); sz+=l; } if(cur.length) revs(await bk('batch',{writes:cur})); } return out; } catch(e){ batch=null; snap=null; if(e&&e.message==='conflict'){ try{ await remoteAll(); markSeen(); }catch(x){} } throw e; } },
+    markSeen(){ markSeen(); },
     async list(c){
       await init(); if(kind==='unavailable') throw Object.assign(new Error('storage_unavailable'),{code:'storage_unavailable'});
       if(kind==='remote') return Object.values((await remoteAll())[c]||{}).map(clone);
@@ -3687,7 +3690,7 @@ const Store=(()=>{
     async put(c,id,obj){
       await init(); if(kind==='unavailable') throw Object.assign(new Error('storage_unavailable'),{code:'storage_unavailable'});
       let send=obj;
-      if(kind==='remote'&&TRACK[c]&&snap){ const base=Number(((snap[c]||{})[id]||{})._rev||0); send=clone(obj); send._rev=base; }
+      if(kind==='remote'&&TRACK[c]&&snap){ const key=c+'/'+id; const base=(key in seen)?seen[key]:Number(((snap[c]||{})[id]||{})._rev||0); send=clone(obj); send._rev=base; }
       if(isHeavy(c)){ (heavy[c]=heavy[c]||{})[String(id)]=clone(obj); }
       else if(kind==='remote'&&snap){ const o=clone(obj); if(send!==obj) o._rev=send._rev; (snap[c]=snap[c]||{})[id]=o; }
       if(kind==='remote'){ if(batch){ batch.push({col:c,id,obj:clone(send)}); return; } revs(await bk('put',{col:c,id,obj:send})); return; }
@@ -4847,6 +4850,7 @@ async function load(){
   S.me={id:d.user.id,name:d.user.name,role:d.user.role,perms:d.user.perms||{},canEdit:d.user.role==='admin'||MGMT_PERMS.some(k=>(d.user.perms||{})[k]),canWrite:true};
   S.badges=d.badges||[]; S.cases=new Map((d.cases||[]).map(c=>[c.id,c])); S.dec=new Map(Object.entries(d.decisions||{})); S.deleted=d.deleted||[]; S.inbox=d.inbox||[]; S.inboxKeys=d.inboxKeys||[]; S.inboxTaken=d.inboxTaken||{}; S.draftIdx=d.draftIdx||{}; S.draftByCase=d.draftByCase||{}; S.inboxKeyMap=d.inboxKeyMap||{}; S.myDrafts=d.myDrafts||[]; S.draftMoved=d.draftMoved||[]; S.reminders=d.reminders||[]; setTimeout(()=>{ try{ draftReconcile_(); }catch(e){} },300); S.inboxDis=d.inboxDis||[]; S.inboxGroupMap=d.inboxGroupMap||{};
   S.settings=Object.assign({sep:true,reqQuote:true,reqBadge:true,brandLogo:'',brandPrimary:'#1f4e78',brandAccent:'#c9a86a'},d.settings||{}); applyBrand(); S.audit=d.audit||[]; S.users=d.users||[];
+  try{ Store.markSeen(); }catch(e){}
 }
 async function reload(){ await load(); onData(); }
 function toast(t,bad){ if(bad){ try{ dirtyOnError_(); }catch(e){} } t=trStr(String(t||'')); const b=$('#banner'); b.innerHTML='<div class="banner toastx '+(bad?'bad':'ok')+'" role="'+(bad?'alert':'status')+'"><span class="ti">'+(bad?'!':'✓')+'</span><span>'+esc(t)+'</span></div>'; clearTimeout(toast.t); toast.t=setTimeout(()=>{b.innerHTML='';},6000); }
